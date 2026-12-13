@@ -1,0 +1,598 @@
+Text
+├── index.html
+├── metadata.json
+├── package.json
+├── tsconfig.json
+├── vite.config.ts
+└── src/
+    ├── App.tsx
+    ├── index.css
+    ├── main.tsx
+    ├── types/
+    │   └── game.ts
+    ├── components/
+    │   ├── HudOverlay.tsx
+    │   ├── MainMenu.tsx
+    │   ├── Minimap.tsx
+    │   └── PauseAndEndScreens.tsx
+    └── game/
+        ├── GameEngine.ts      (Core Three.js loop, AI, weapons, bombs, boosters, fences)
+        ├── audio.ts           (Procedural Web Audio SFX synthesizer)
+        ├── mapBuilder.ts      (Ruined downtown city, tanks, helicopters, pickups)
+        ├── models.ts          (3D weapons, soldiers, tanks, choppers, fences, bombs)
+        ├── particles.ts       (Pooled volumetric smoke, sparks, tracers, explosions)
+        ├── physics.ts         (AABB + oriented fence collision & raycasting)
+        └── textures.ts        (Procedural Canvas PBR textures)
+Run Locally
+Bash
+npm install
+npm run dev
+package.json
+JSON
+{
+  "name": "react-example",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port=3000 --host=0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview",
+    "clean": "rm -rf dist server.js",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/three": "^0.187.0",
+    "@vitejs/plugin-react": "^6.1.1",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "lucide-react": "^0.546.0",
+    "motion": "^12.23.24",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "three": "^0.187.0",
+    "vite": "^8.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "autoprefixer": "^10.4.21",
+    "esbuild": "^0.25.0",
+    "tailwindcss": "^4.3.3",
+    "tsx": "^4.21.0",
+    "typescript": "^7.0.2",
+    "@types/express": "^4.17.21"
+  }
+}
+src/App.tsx
+Tsx
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { HudOverlay } from './components/HudOverlay';
+import { MainMenu } from './components/MainMenu';
+import { PauseAndEndScreens } from './components/PauseAndEndScreens';
+import { GameEngine } from './game/GameEngine';
+import { MinimapBuilding } from './game/mapBuilder';
+import {
+  DEFAULT_SETTINGS,
+  GameScreen,
+  GameSettings,
+  HudSnapshot,
+  MissionId,
+  MissionRecord,
+} from './types/game';
+
+const SETTINGS_KEY = 'warzone_zero_settings_v1';
+const RECORDS_KEY = 'warzone_zero_records_v1';
+
+const INITIAL_HUD: HudSnapshot = {
+  health: 100,
+  maxHealth: 100,
+  armor: 75,
+  maxArmor: 100,
+  stamina: 100,
+  activeWeapon: 'primary',
+  magAmmo: { primary: 36, secondary: 18 },
+  reserveAmmo: { primary: 288, secondary: 126 },
+  grenades: 5,
+  medkits: 4,
+  fences: 5,
+  maxFences: 6,
+  isReloading: false,
+  reloadProgress: 0,
+  isAds: false,
+  isSprinting: false,
+  isCrouching: false,
+  crosshairSpread: 10,
+  playerHeadingDeg: 0,
+  playerPos: { x: 0, y: 0, z: 26 },
+  currentObjectiveIndex: 0,
+  totalObjectives: 4,
+  activeObjective: null,
+  squad: [],
+  enemiesRemaining: 0,
+  enemiesAlerted: 0,
+  kills: 0,
+  vehicleKills: 0,
+  reinforcementWave: 1,
+  headshots: 0,
+  shotsFired: 0,
+  shotsHit: 0,
+  elapsedSeconds: 0,
+  damageIndicatorAngle: null,
+  damageFlash: 0,
+  healFlash: 0,
+  hitmarkerType: 'none',
+  interactPrompt: null,
+  interactProgress: 0,
+  checkpointBanner: null,
+  radioFeed: [],
+  minimapBlips: [],
+  screenMarkers: [],
+  pointerLocked: false,
+};
+
+function loadSettings(): GameSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+function loadRecords(): Partial<Record<MissionId, MissionRecord>> {
+  try {
+    const raw = localStorage.getItem(RECORDS_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
+
+export default function App() {
+  const canvasMountRef = useRef<HTMLDivElement>(null);
+  const engineRef = useRef<GameEngine | null>(null);
+
+  const [screen, setScreen] = useState<GameScreen>('menu');
+  const [selectedMission, setSelectedMission] = useState<MissionId>('ashfall');
+  const [settings, setSettings] = useState<GameSettings>(loadSettings);
+  const [records, setRecords] = useState<Partial<Record<MissionId, MissionRecord>>>(loadRecords);
+  const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
+  const [buildings, setBuildings] = useState<MinimapBuilding[]>([]);
+
+  const handleMissionComplete = useCallback(
+    (missionId: MissionId, timeSec: number, kills: number) => {
+      setRecords((prev) => {
+        const existing = prev[missionId];
+        const nextRecord: MissionRecord = {
+          completed: true,
+          bestTimeSec: existing?.completed ? Math.min(existing.bestTimeSec, timeSec) : timeSec,
+          bestKills: existing?.completed ? Math.max(existing.bestKills, kills) : kills,
+        };
+        const updated = { ...prev, [missionId]: nextRecord };
+        try {
+          localStorage.setItem(RECORDS_KEY, JSON.stringify(updated));
+        } catch {
+          // ignore quota errors
+        }
+        return updated;
+      });
+    },
+    []
+  );
+
+  useEffect(() => {
+    const mount = canvasMountRef.current;
+    if (!mount) return;
+
+    const engine = new GameEngine(mount, settings, {
+      onHudUpdate: (snapshot) => setHud(snapshot),
+      onScreenChange: (nextScreen) => setScreen(nextScreen),
+      onMissionComplete: handleMissionComplete,
+    });
+    engineRef.current = engine;
+    setBuildings(engine.getMapBuildings());
+
+    return () => {
+      engine.dispose();
+      engineRef.current = null;
+    };
+    // Mount WebGL engine once
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleUpdateSettings = useCallback((next: GameSettings) => {
+    setSettings(next);
+    engineRef.current?.updateSettings(next);
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore quota errors
+    }
+  }, []);
+
+  const handleDeploy = useCallback((id: MissionId) => {
+    setSelectedMission(id);
+    engineRef.current?.startMission(id);
+  }, []);
+
+  return (
+    <div className="relative w-full h-full bg-[#090B0E] overflow-hidden">
+      {/* Isolated WebGL Mount Container */}
+      <div ref={canvasMountRef} className="w-full h-full" />
+
+      {screen === 'menu' && (
+        <MainMenu
+          selectedMission={selectedMission}
+          onSelectMission={setSelectedMission}
+          onDeploy={handleDeploy}
+          settings={settings}
+          onUpdateSettings={handleUpdateSettings}
+          records={records}
+        />
+      )}
+
+      {screen === 'playing' && (
+        <HudOverlay
+          hud={hud}
+          buildings={buildings}
+          onLockPointer={() => engineRef.current?.requestPointerLock()}
+          onSelectWeapon={(slot) => engineRef.current?.selectWeapon(slot)}
+          onThrowBomb={() => engineRef.current?.triggerBomb()}
+          onUseBooster={() => engineRef.current?.triggerHealthBooster()}
+          onDeployFence={() => engineRef.current?.triggerDeployFence()}
+        />
+      )}
+
+      <PauseAndEndScreens
+        screen={screen}
+        hud={hud}
+        settings={settings}
+        onUpdateSettings={handleUpdateSettings}
+        onResume={() => engineRef.current?.resumeGame()}
+        onRetryCheckpoint={() => engineRef.current?.retryCheckpoint()}
+        onRestartMission={() => engineRef.current?.startMission(selectedMission)}
+        onReturnToMenu={() => engineRef.current?.returnToMenu()}
+      />
+    </div>
+  );
+}
+src/types/game.ts
+Ts
+export type GameScreen = 'menu' | 'playing' | 'paused' | 'victory' | 'defeat';
+
+export type MissionId = 'ashfall' | 'sector_sweep' | 'convoy_ambush';
+
+export interface GameSettings {
+  sensitivity: number;
+  fov: number;
+  volume: number;
+  graphicsQuality: 'high' | 'medium';
+  invertY: boolean;
+}
+
+export const DEFAULT_SETTINGS: GameSettings = {
+  sensitivity: 1.0,
+  fov: 78,
+  volume: 0.75,
+  graphicsQuality: 'high',
+  invertY: false,
+};
+
+export interface MissionConfig {
+  id: MissionId;
+  codeName: string;
+  title: string;
+  sector: string;
+  threatLevel: 'High' | 'Severe' | 'Critical';
+  briefing: string;
+  estimatedTime: string;
+  objectives: MissionObjectiveTemplate[];
+}
+
+export type ObjectiveKind =
+  | 'reach_checkpoint'
+  | 'secure_terminal'
+  | 'destroy_target'
+  | 'eliminate_squad'
+  | 'extract';
+
+export interface MissionObjectiveTemplate {
+  id: string;
+  title: string;
+  description: string;
+  kind: ObjectiveKind;
+  position: { x: number; y: number; z: number };
+  radius: number;
+  interactRequired?: boolean;
+  targetHp?: number;
+}
+
+export interface ActiveObjective {
+  id: string;
+  title: string;
+  description: string;
+  kind: ObjectiveKind;
+  position: { x: number; y: number; z: number };
+  radius: number;
+  completed: boolean;
+  progress: number;
+  interactRequired: boolean;
+  targetHp?: number;
+}
+
+export type WeaponSlot = 'primary' | 'secondary';
+
+export interface WeaponSpec {
+  id: WeaponSlot;
+  name: string;
+  designation: string;
+  fireMode: 'AUTO' | 'SEMI';
+  magSize: number;
+  maxReserve: number;
+  fireRateMs: number;
+  damage: number;
+  headshotMult: number;
+  reloadTimeSec: number;
+  spreadBase: number;
+  spreadAds: number;
+  recoilPitch: number;
+  recoilYaw: number;
+  range: number;
+}
+
+export const WEAPONS: Record<WeaponSlot, WeaponSpec> = {
+  primary: {
+    id: 'primary',
+    name: 'M4A1 SOPMOD',
+    designation: '5.56mm Tactical Carbine',
+    fireMode: 'AUTO',
+    magSize: 36,
+    maxReserve: 288,
+    fireRateMs: 90,
+    damage: 30,
+    headshotMult: 2.1,
+    reloadTimeSec: 1.55,
+    spreadBase: 0.02,
+    spreadAds: 0.0035,
+    recoilPitch: 0.014,
+    recoilYaw: 0.005,
+    range: 340,
+  },
+  secondary: {
+    id: 'secondary',
+    name: 'M9A3 TACTICAL',
+    designation: '9mm Sidearm',
+    fireMode: 'SEMI',
+    magSize: 18,
+    maxReserve: 126,
+    fireRateMs: 175,
+    damage: 36,
+    headshotMult: 2.0,
+    reloadTimeSec: 1.2,
+    spreadBase: 0.015,
+    spreadAds: 0.003,
+    recoilPitch: 0.02,
+    recoilYaw: 0.004,
+    range: 220,
+  },
+};
+
+export interface SquadMemberHud {
+  id: string;
+  callsign: string;
+  role: string;
+  health: number;
+  maxHealth: number;
+  status: 'Following' | 'Engaging' | 'Suppressing' | 'Downed';
+  x: number;
+  z: number;
+}
+
+export interface MinimapBlip {
+  id: string;
+  type: 'enemy' | 'squad' | 'objective' | 'supply' | 'extract' | 'fence' | 'booster';
+  x: number;
+  z: number;
+  alerted?: boolean;
+  label?: string;
+}
+
+export interface RadioMessage {
+  id: number;
+  sender: string;
+  text: string;
+  timestamp: number;
+}
+
+export interface ScreenMarker {
+  id: string;
+  label: string;
+  distance: number;
+  x: number;
+  y: number;
+  inFront: boolean;
+  kind: 'objective' | 'extract' | 'supply' | 'enemy';
+}
+
+export interface HudSnapshot {
+  health: number;
+  maxHealth: number;
+  armor: number;
+  maxArmor: number;
+  stamina: number;
+  activeWeapon: WeaponSlot;
+  magAmmo: Record<WeaponSlot, number>;
+  reserveAmmo: Record<WeaponSlot, number>;
+  grenades: number;
+  medkits: number;
+  fences: number;
+  maxFences: number;
+  isReloading: boolean;
+  reloadProgress: number;
+  isAds: boolean;
+  isSprinting: boolean;
+  isCrouching: boolean;
+  crosshairSpread: number;
+  playerHeadingDeg: number;
+  playerPos: { x: number; y: number; z: number };
+  currentObjectiveIndex: number;
+  totalObjectives: number;
+  activeObjective: ActiveObjective | null;
+  squad: SquadMemberHud[];
+  enemiesRemaining: number;
+  enemiesAlerted: number;
+  kills: number;
+  vehicleKills: number;
+  reinforcementWave: number;
+  headshots: number;
+  shotsFired: number;
+  shotsHit: number;
+  elapsedSeconds: number;
+  damageIndicatorAngle: number | null;
+  damageFlash: number;
+  healFlash: number;
+  hitmarkerType: 'none' | 'body' | 'head' | 'kill';
+  interactPrompt: string | null;
+  interactProgress: number;
+  checkpointBanner: string | null;
+  radioFeed: RadioMessage[];
+  minimapBlips: MinimapBlip[];
+  screenMarkers: ScreenMarker[];
+  pointerLocked: boolean;
+}
+
+export interface MissionRecord {
+  bestTimeSec: number;
+  bestKills: number;
+  completed: boolean;
+}
+
+export const MISSIONS: MissionConfig[] = [
+  {
+    id: 'ashfall',
+    codeName: 'OP-01',
+    title: 'Operation Ashfall',
+    sector: 'Downtown Financial District',
+    threatLevel: 'Critical',
+    briefing:
+      'Hostile forces have fortified the ruined downtown core and deployed an anti-air jammer blocking evac aircraft. Link up at Forward Checkpoint Alpha, breach the Apex Bank Tower to neutralize their comms relay, destroy the overpass jammer, and extract at LZ Bravo.',
+    estimatedTime: '4–6 min',
+    objectives: [
+      {
+        id: 'obj_alpha',
+        title: 'Secure Checkpoint Alpha',
+        description: 'Clear hostile resistance at the central barricade and advance to Forward Checkpoint Alpha.',
+        kind: 'reach_checkpoint',
+        position: { x: 0, y: 0, z: -48 },
+        radius: 13,
+      },
+      {
+        id: 'obj_comms',
+        title: 'Disable Bank Comms Relay',
+        description: 'Breach the mega Apex Bank interior and hold [F] at the encrypted terminal.',
+        kind: 'secure_terminal',
+        position: { x: -52, y: 0.5, z: -86 },
+        radius: 6.5,
+        interactRequired: true,
+      },
+      {
+        id: 'obj_jammer',
+        title: 'Destroy Overpass AA Jammer',
+        description: 'Ascend the massive highway overpass ramp to destroy the anti-air jammer core.',
+        kind: 'destroy_target',
+        position: { x: 52, y: 8.1, z: -82 },
+        radius: 7.5,
+        targetHp: 260,
+      },
+      {
+        id: 'obj_extract',
+        title: 'Extract at Helipad LZ Bravo',
+        description: 'Push through heavy armor and reinforcements to the northern extraction pad.',
+        kind: 'extract',
+        position: { x: 0, y: 0.2, z: -152 },
+        radius: 12,
+      },
+    ],
+  },
+  {
+    id: 'sector_sweep',
+    codeName: 'OP-02',
+    title: 'Iron Corridor',
+    sector: 'East Boulevard & Rooftop Perch',
+    threatLevel: 'Severe',
+    briefing:
+      'Enemy recon snipers, heavy armor, and attack helicopters control the elevated East Boulevard overpass. Sweep the western plaza, purge the rooftop command post, and clear the extraction courtyard.',
+    estimatedTime: '3–5 min',
+    objectives: [
+      {
+        id: 'sweep_plaza',
+        title: 'Clear West Plaza Checkpoint',
+        description: 'Neutralize hostile defenders holding the ruined transit plaza.',
+        kind: 'reach_checkpoint',
+        position: { x: -46, y: 0, z: -40 },
+        radius: 13,
+      },
+      {
+        id: 'sweep_roof',
+        title: 'Eliminate Rooftop Overwatch',
+        description: 'Climb the highway overpass ramp to breach the rooftop command terminal.',
+        kind: 'secure_terminal',
+        position: { x: 52, y: 8.1, z: -82 },
+        radius: 6.5,
+        interactRequired: true,
+      },
+      {
+        id: 'sweep_extract',
+        title: 'Reach Extraction LZ Bravo',
+        description: 'Move north to the extraction helipad with Nomad Squad.',
+        kind: 'extract',
+        position: { x: 0, y: 0.2, z: -152 },
+        radius: 12,
+      },
+    ],
+  },
+  {
+    id: 'convoy_ambush',
+    codeName: 'OP-03',
+    title: 'Broken Convoy',
+    sector: 'Central Avenue Wreckage',
+    threatLevel: 'High',
+    briefing:
+      'An armored supply convoy was ambushed along Central Avenue. Recover the encrypted flight data module from the forward wreck, destroy the hostile munitions cache, and extract under fire.',
+    estimatedTime: '3–4 min',
+    objectives: [
+      {
+        id: 'convoy_data',
+        title: 'Recover Convoy Data Module',
+        description: 'Reach the downed lead Humvee at Central Intersection and hold [F] to extract the black box.',
+        kind: 'secure_terminal',
+        position: { x: 4, y: 0, z: -74 },
+        radius: 6.5,
+        interactRequired: true,
+      },
+      {
+        id: 'convoy_cache',
+        title: 'Destroy Munitions Cache',
+        description: 'Infiltrate the ruined West Bank checkpoint and destroy the hostile munitions cache.',
+        kind: 'destroy_target',
+        position: { x: -52, y: 0.5, z: -86 },
+        radius: 7.5,
+        targetHp: 220,
+      },
+      {
+        id: 'convoy_extract',
+        title: 'Extract at LZ Bravo',
+        description: 'Rendezvous at the northern helipad for immediate extraction.',
+        kind: 'extract',
+        position: { x: 0, y: 0.2, z: -152 },
+        radius: 12,
+      },
+    ],
+  },
+];
